@@ -20,9 +20,6 @@ jobs:
       CARGO_BUILD_JOBS: '3'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      # Size the disk guard for one crate on a disposable runner.
-      CUA_CI_MIN_FREE_GB: '10'
-      CUA_CI_MIN_FREE_FLOOR_GB: '4'
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -63,7 +60,13 @@ jobs:
             clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev \
             libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
       - name: Run all applicable upstream checks including driver tests
-        run: python3 bin/ci --base "$BASE" --no-install
+        run: |
+          # On small hosted runners, allow a single crate build. Keep both
+          # simulated low-disk conditions in the upstream suite below the guards.
+          if (( $(df --output=avail -B1 . | tail -1) < 40 * 1024 ** 3 )); then
+            export CUA_CI_MIN_FREE_GB=15 CUA_CI_MIN_FREE_FLOOR_GB=11
+          fi
+          python3 bin/ci --base "$BASE" --no-install
       - name: Require clean tree, complete coverage and nonempty passing tests
         run: |
           python3 - <<'PY'
@@ -91,5 +94,5 @@ jobs:
         if: failure()
         run: |
           if test -d .git/bin-ci/logs; then
-            find .git/bin-ci/logs -name '*.log' -exec grep -E -H -A 6 '(^error|^FAIL|^ERROR|^failures:|panicked at|^AssertionError)' {} + | head -n 140 || true
+            find .git/bin-ci/logs -name '*.log' -exec grep -E -H -A 6 '(^error|^FAIL|^ERROR|^failures:|panicked at|^AssertionError|^thread .+ panicked)' {} + | head -n 140 || true
           fi
