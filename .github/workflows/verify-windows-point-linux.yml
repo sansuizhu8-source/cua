@@ -80,9 +80,27 @@ jobs:
           assert (required | {'bin-ci-tests'}) <= set(result['passed'])
           latest = max((d / 'logs').glob('run-*'), key=lambda f: f.stat().st_mtime_ns)
           output = '\n'.join(p.read_text(errors='replace') for p in latest.glob('rust-test*.log'))
-          tests = re.findall(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;', output)
-          assert tests
-          ok, fail, ignored = [sum(map(int, col)) for col in zip(*tests)]
+          # A test may spawn the same executable with a name filter. Count
+          # one complete, unfiltered result per Cargo invocation instead.
+          def top_level_suites(log):
+              suites = {}
+              for section in re.split(r'^ +Running ', log, flags=re.M)[1:]:
+                  name = section.splitlines()[0].split(' (', 1)[0]
+                  rows = re.findall(
+                      r'^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; '
+                      r'0 measured; 0 filtered out;', section, re.M)
+                  assert len(rows) == 1 and name not in suites, (name, rows)
+                  counts = tuple(map(int, rows[0]))
+                  total = re.search(r'^running (\d+) tests?$', section, re.M)
+                  assert total and int(total[1]) == sum(counts), (name, counts)
+                  suites[name] = counts
+              assert suites
+              return suites
+          suites = top_level_suites(output)
+          for name, row in suites.items():
+              print(f'Driver suite: {name} {row}')
+          tests = list(suites.values())
+          ok, fail, ignored = map(sum, zip(*tests))
           assert ok and not fail
           print(f'Linux driver: {ok} passed, {fail} failed, {ignored} ignored in {len(tests)} test programs')
           for line in (latest / 'bin-ci-tests.log').read_text().splitlines():
