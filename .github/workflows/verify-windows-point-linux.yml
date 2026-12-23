@@ -1,0 +1,95 @@
+name: Verify Windows point typing on Linux
+on:
+  push:
+    branches: ['ci/windows-point-linux-3c0fcf0e']
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: github.repository == 'sansuizhu8-source/cua' && github.ref == 'refs/heads/ci/windows-point-linux-3c0fcf0e'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      DRIVER: '3c0fcf0ec5f6092fe7a317247cbe727dbf31bc4c'
+      BASE: '1a83fddc295473f2f871a56fdf171eaa9646c529'
+      CUA_TELEMETRY: '0'
+      DO_NOT_TRACK: '1'
+      CUA_CI_REQUIRE_TOOLS: '1'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '3'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      # Size the disk guard for one crate on a disposable runner.
+      CUA_CI_MIN_FREE_GB: '10'
+      CUA_CI_MIN_FREE_FLOOR_GB: '4'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: '3c0fcf0ec5f6092fe7a317247cbe727dbf31bc4c'
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify driver-only commit and unchanged upstream tests
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(git rev-parse HEAD)" = "$DRIVER"
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          test "$(git diff --name-only "$BASE" HEAD)" = 'libs/cua-driver/rust/crates/cua-driver/src/live/program.rs'
+          test "$(git rev-parse HEAD:libs/cua-driver/rust/crates/cua-driver/src/live/program.rs)" = d8a2e2ad5a5dee4e7d0b564100340fcb5f50725d
+          test "$(git rev-parse HEAD:scripts/ci/tests/test_nofile_limit.py)" = 50f9ea4429a48d65d9a763ac1119c016aefe2c0a
+          test -z "$(git status --porcelain)"
+          git diff --check "$BASE" HEAD
+          git show --stat -1
+          df -h .
+          echo "Open file limits: $(ulimit -Sn) / $(ulimit -Hn)"
+      - name: Original file limit tests and workflow sync
+        run: |
+          python3 -m unittest discover -s scripts/ci/tests -p test_nofile_limit.py -v
+          python3 bin/ci --verify-sync
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install pinned Rust with rustfmt and clippy
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --component clippy,rustfmt
+          rustc +1.97.1 -Vv
+      - name: Run upstream quick checks including the CI script suite
+        run: python3 bin/ci --base "$BASE" --quick --no-install
+      - name: Install driver build dependencies on the runner
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
+      - name: Run all applicable upstream checks including driver tests
+        run: python3 bin/ci --base "$BASE" --no-install
+      - name: Require clean tree, complete coverage and nonempty passing tests
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          d = pathlib.Path('.git/bin-ci')
+          result = json.loads((d / 'last-run.json').read_text())
+          print(result)
+          assert result['head'] == os.environ['DRIVER'] and result['base'] == os.environ['BASE']
+          assert result['clean'] and not any(result[k] for k in ('failed','skipped','deferred'))
+          required = {'rust-' + key + ':libs/cua-driver/rust' for key in ('fmt','clippy','test')}
+          assert (required | {'bin-ci-tests'}) <= set(result['passed'])
+          latest = max((d / 'logs').glob('run-*'), key=lambda f: f.stat().st_mtime_ns)
+          output = '\n'.join(p.read_text(errors='replace') for p in latest.glob('rust-test*.log'))
+          tests = re.findall(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;', output)
+          assert tests
+          ok, fail, ignored = [sum(map(int, col)) for col in zip(*tests)]
+          assert ok and not fail
+          print(f'Linux driver: {ok} passed, {fail} failed, {ignored} ignored in {len(tests)} test programs')
+          for line in (latest / 'bin-ci-tests.log').read_text().splitlines():
+              if line.startswith(('Ran ', 'OK', 'bin/ci:')):
+                  print(line)
+          PY
+          git diff --exit-code HEAD
+      - name: Show test diagnostics on failure
+        if: failure()
+        run: |
+          if test -d .git/bin-ci/logs; then
+            find .git/bin-ci/logs -name '*.log' -exec grep -E -H -A 6 '(^error|^FAIL|^ERROR|^failures:|panicked at|^AssertionError)' {} + | head -n 140 || true
+          fi
